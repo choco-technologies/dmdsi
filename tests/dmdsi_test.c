@@ -1,32 +1,50 @@
 #define DMOD_ENABLE_REGISTRATION ON
 #include "dmod_test.h"
-#include "dmdsi.h"
-
-static dmdsi_t g_handle = NULL;
+#include "dmdsi_sequence.h"
+#include <errno.h>
 
 void dmod_test_setup(void)
 {
-    g_handle = dmdsi_create();
 }
 
 void dmod_test_teardown(void)
 {
-    dmdsi_destroy(g_handle);
-    g_handle = NULL;
 }
 
-DMOD_TEST_STEP(dmdsi_create)
+DMOD_TEST_STEP(commands_with_and_without_parameters)
 {
-    DMOD_TEST_EXPECT_NOT_NULL(g_handle);
+    const char *at = "11 E0:00 2A:00,01,02,1F";
+    dmdsi_step_t step;
+    DMOD_TEST_EXPECT_EQ(dmdsi_next_step(&at, &step), 1);
+    DMOD_TEST_EXPECT_EQ(step.command, 0x11);
+    DMOD_TEST_EXPECT_EQ(step.count, 0);
+    DMOD_TEST_EXPECT_EQ(dmdsi_next_step(&at, &step), 1);
+    DMOD_TEST_EXPECT_EQ(step.command, 0xE0);
+    DMOD_TEST_EXPECT_EQ(step.count, 1);
+    DMOD_TEST_EXPECT_EQ(dmdsi_next_step(&at, &step), 1);
+    DMOD_TEST_EXPECT_EQ(step.count, 4);
+    DMOD_TEST_EXPECT_EQ(step.params[3], 0x1F);
+    DMOD_TEST_EXPECT_EQ(dmdsi_next_step(&at, &step), 0);
 }
 
-DMOD_TEST_STEP(dmdsi_is_valid)
+DMOD_TEST_STEP(pauses)
 {
-    DMOD_TEST_EXPECT_TRUE(dmdsi_is_valid(g_handle));
+    const char *at = "  ~120  29 ";
+    dmdsi_step_t step;
+    DMOD_TEST_EXPECT_EQ(dmdsi_next_step(&at, &step), 1);
+    DMOD_TEST_EXPECT_EQ(step.pause_ms, 120);
+    DMOD_TEST_EXPECT_EQ(dmdsi_next_step(&at, &step), 1);
+    DMOD_TEST_EXPECT_EQ(step.command, 0x29);
+    DMOD_TEST_EXPECT_EQ(dmdsi_next_step(&at, &step), 0);
 }
 
-DMOD_TEST_STEP(dmdsi_destroy_null)
+DMOD_TEST_STEP(wrong_lines_are_refused)
 {
-    /* Destroying NULL must not crash. */
-    dmdsi_destroy(NULL);
+    static const char wrong[][8] = { "xx", "100", "E0:", "E0:1G", "~", "~0", "11;29" };
+    for (unsigned i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++)
+    {
+        const char *at = wrong[i];
+        dmdsi_step_t step;
+        DMOD_TEST_EXPECT_EQ(dmdsi_next_step(&at, &step), -EINVAL);
+    }
 }
