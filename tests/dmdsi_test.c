@@ -40,7 +40,7 @@ DMOD_TEST_STEP(pauses)
 
 DMOD_TEST_STEP(wrong_lines_are_refused)
 {
-    static const char *const wrong[] = { "xx", "100", "E0:", "E0:1G", "~", "~0", "11;29" };
+    static const char wrong[][8] = { "xx", "100", "E0:", "E0:1G", "~", "~0", "11;29" };
     for (unsigned i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++)
     {
         const char *at = wrong[i];
