@@ -5,3 +5,4 @@ memory and loads and unloads a module. Every 10 s it prints how many of its poll
 picture: it must stay still.
 
 `dsitest touch [seconds]`: a dot under every finger, read from `/dev/dmgt9110` (dmgt911).
+\n`dsitest shot [step]`: the frame buffer, every step-th pixel (2 by default), as base64 on the console.\n

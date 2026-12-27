@@ -84,6 +84,45 @@ static int touch(void *fp, const dmdrvi_gfx_info_t *info, uint32_t seconds)
     return 0;
 }
 
+/* The picture as the driver holds it, every `step`-th pixel, as base64 lines "@<line>:..." - for a look from the host */
+static void shot(void *fp, const dmdrvi_gfx_info_t *info, uint32_t step)
+{
+    static const char digits[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    void *pixels = NULL;
+    if (Dmod_Ioctl(fp, DMDRVI_IOCTL_GFX_GET_FRAMEBUFFER, &pixels) != 0 || pixels == NULL)
+    {
+        Dmod_Printf("dsitest: no frame buffer\n");
+        return;
+    }
+    uint32_t width = info->width / step, height = info->height / step;
+    /* a line of the picture goes out in pieces of 48 pixels (128 characters): "@<y>.<x>:<base64>" */
+    char line[129];
+    Dmod_Printf("@shot %u %u\n", (unsigned)width, (unsigned)height);
+    for (uint32_t y = 0; y < height; y++)
+    {
+        const uint16_t *from = (const uint16_t *)((const uint8_t *)pixels + (size_t)y * step * info->stride);
+        for (uint32_t x = 0; x < width; x += 48U)
+        {
+            uint32_t n = 0, bits = 0, count = 0;
+            for (uint32_t i = x; i < width && i < x + 48U; i++)
+            {
+                bits = (bits << 16) | from[i * step];
+                count += 16U;
+                while (count >= 6U)
+                {
+                    count -= 6U;
+                    line[n++] = digits[(bits >> count) & 63U];
+                }
+            }
+            if (count != 0U)
+                line[n++] = digits[(bits << (6U - count)) & 63U];
+            line[n] = '\0';
+            Dmod_Printf("@%u.%u:%s\n", (unsigned)y, (unsigned)x, line);
+        }
+    }
+    Dmod_Printf("@end\n");
+}
+
 static void run(void *fp, const dmdrvi_gfx_info_t *info, uint8_t *from, uint8_t *to, uint32_t seconds)
 {
     uint32_t start = dmosi_get_tick_count();
@@ -136,6 +175,14 @@ int main(int argc, char *argv[])
         return -1;
     }
     dmdrvi_gfx_info_t info = { 0 };
+    if (argc > 1 && strcmp(argv[1], "shot") == 0)
+    {
+        uint32_t step = argc > 2 ? parse_seconds(argv[2]) : 2U;
+        if (step != 0U && Dmod_Ioctl(fp, DMDRVI_IOCTL_GFX_GET_INFO, &info) == 0)
+            shot(fp, &info, step);
+        Dmod_FileClose(fp);
+        return 0;
+    }
     if (touching)
     {
         int result = -1;
