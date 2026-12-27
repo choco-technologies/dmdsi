@@ -15,9 +15,10 @@
  * The MIPI DSI host of the ESP32-P4 (rev 3.x): 2 data lanes.
  *
  *  - The PHY is supplied by LDO_VO3 (2.5 V), its PLL runs from the XTAL; the pixel clock is PLL_F240M divided.
- *  - The video goes from the frame buffer through the DW-GDMA to the DSI bridge. The channel reloads its registers after
- *    each frame by itself (the auto reload of the DMA), so the refresh needs neither an interrupt nor the CPU: nothing that
- *    masks the interrupts can disturb it. What the bridge could not be fed in time it counts as an underrun.
+ *  - The video goes from the frame buffer through the DW-GDMA to the DSI bridge. The channel runs a list of one descriptor, the
+ *    frame; its interrupt at the end of a frame arms the descriptor again, with the buffer that is to be shown, and starts the
+ *    channel (the way ESP-IDF does it - the registers of a running channel cannot be written, so a buffer cannot be exchanged
+ *    under its auto reload). The vertical blank is the time it has; what comes late the bridge counts as an underrun.
  */
 
 #define ROM_DELAY_US            0x4fc0003cU
@@ -33,6 +34,17 @@
 #define WAIT_LOOPS              1000000U
 #define ESCAPE_CLOCK_MHZ        18U
 #define TIMEOUT_CLOCK_MHZ       10U
+#define FRAME_TIMEOUT_MS        100U
+
+/* The interrupt of the DW-GDMA (the source 24 of the interrupt matrix) on the line 11 of the CLIC, which nothing else takes */
+#define DMA_IRQ_LINE            11U
+#define DMA_IRQ_ID              (16U + DMA_IRQ_LINE)
+#define INTMTX_DMA_MAP_REG      (0x500D6000U + 4U * 24U)
+#define CLIC_INT_CTRL_REG       (0x20801000U + 4U * DMA_IRQ_ID)
+#define CLIC_INT_IE             (1U << 8)
+
+#define DMA_HEAP                "dma"           /* dmod-boot's heap of the internal RAM seen without the cache */
+#define UNCACHED_OFFSET         0x40000000U     /* its addresses are the hardware's plus this */
 
 static struct
 {
@@ -41,6 +53,10 @@ static struct
     int16_t     pin_backlight;
     uint32_t    underruns;
     uint32_t    frames;
+    void       *descriptor_memory;
+    dw_gdma_link_list_item_t *descriptor;       /* uncached */
+    volatile uint32_t next;                     /* the frame buffer the next frame is taken from */
+    volatile uint32_t started;                  /* frames the channel has been started for */
 } s_dsi = { .pin_backlight = -1 };
 
 static void delay_us(uint32_t us)
@@ -367,11 +383,71 @@ static void video_timing(const dmdsi_config_t *c)
     mipi_dsi_brg_ll_set_vertical_timing(&MIPI_DSI_BRIDGE, c->vsync_width, c->vback_porch, c->height, c->vfront_porch);
 }
 
-/* The channel sends the frame buffer to the bridge, again and again: all its registers are reloaded after each frame */
-static void dma_start(const void *framebuffer, uint32_t bytes)
+static uint32_t hardware_address(const void *uncached)
+{
+    return (uint32_t)(uintptr_t)uncached - UNCACHED_OFFSET;
+}
+
+/* One frame: the descriptor with the buffer to show, and the channel on it */
+static void dma_send_frame(void)
+{
+    dw_gdma_link_list_item_t *item = s_dsi.descriptor;
+
+    dw_gdma_ll_lli_set_src_addr(item, s_dsi.next);
+    dw_gdma_ll_lli_set_block_markers(item, false, true, true);      /* the last block; the hardware takes "valid" back */
+    s_dsi.started++;
+    dw_gdma_ll_channel_set_link_list_head_addr(&DW_GDMA, DMA_CHANNEL, hardware_address(item));
+    dw_gdma_ll_channel_enable(&DW_GDMA, DMA_CHANNEL, true);
+}
+
+static void dma_irq(void)
+{
+    uint32_t status = dw_gdma_ll_channel_get_intr_status(&DW_GDMA, DMA_CHANNEL);
+
+    dw_gdma_ll_channel_clear_intr(&DW_GDMA, DMA_CHANNEL, status);
+    if ((status & DW_GDMA_LL_CHANNEL_EVENT_DMA_TFR_DONE) != 0U && s_dsi.video)
+        dma_send_frame();
+}
+
+DMOD_IRQ_HANDLER(11)
+{
+    dma_irq();
+}
+
+static void dma_irq_enable(bool enable)
+{
+    volatile uint32_t *map = (volatile uint32_t *)INTMTX_DMA_MAP_REG;
+    volatile uint32_t *control = (volatile uint32_t *)CLIC_INT_CTRL_REG;
+
+    Dmod_EnterCritical();
+    if (enable)
+    {
+        *map = DMA_IRQ_ID;
+        *control |= CLIC_INT_IE;
+    }
+    else
+    {
+        *control &= ~CLIC_INT_IE;
+    }
+    Dmod_ExitCritical();
+}
+
+static int dma_start(const void *framebuffer, uint32_t bytes)
 {
     dw_gdma_dev_t *dma = &DW_GDMA;
     int __DECLARE_RCC_ATOMIC_ENV __attribute__((unused)) = 0;
+
+    if (s_dsi.descriptor_memory == NULL)
+        s_dsi.descriptor_memory = Dmod_MallocTagged(DMA_HEAP, 2U * sizeof(dw_gdma_link_list_item_t));
+    uintptr_t address = ((uintptr_t)s_dsi.descriptor_memory + sizeof(dw_gdma_link_list_item_t) - 1U)
+                        & ~(uintptr_t)(sizeof(dw_gdma_link_list_item_t) - 1U);
+    if (s_dsi.descriptor_memory == NULL || (address >> 28) != 0x8U)
+    {
+        DMOD_LOG_ERROR("dmdsi: no memory of the heap \"%s\" for the descriptor of the DMA\n", DMA_HEAP);
+        return -ENOMEM;
+    }
+    s_dsi.descriptor = (dw_gdma_link_list_item_t *)address;
+    memset(s_dsi.descriptor, 0, sizeof(*s_dsi.descriptor));
 
     Dmod_EnterCritical();
     dw_gdma_ll_enable_bus_clock(0, true);
@@ -379,31 +455,39 @@ static void dma_start(const void *framebuffer, uint32_t bytes)
     Dmod_ExitCritical();
     dw_gdma_ll_reset(dma);
     dw_gdma_ll_enable_controller(dma, true);
+    dw_gdma_ll_enable_intr_global(dma, true);
 
     dw_gdma_ll_channel_set_trans_flow(dma, DMA_CHANNEL, DW_GDMA_ROLE_MEM, DW_GDMA_ROLE_PERIPH_DSI, DW_GDMA_FLOW_CTRL_SELF);
-    dw_gdma_ll_channel_set_src_multi_block_type(dma, DMA_CHANNEL, DW_GDMA_BLOCK_TRANSFER_RELOAD);
-    dw_gdma_ll_channel_set_dst_multi_block_type(dma, DMA_CHANNEL, DW_GDMA_BLOCK_TRANSFER_RELOAD);
+    dw_gdma_ll_channel_set_src_multi_block_type(dma, DMA_CHANNEL, DW_GDMA_BLOCK_TRANSFER_LIST);
+    dw_gdma_ll_channel_set_dst_multi_block_type(dma, DMA_CHANNEL, DW_GDMA_BLOCK_TRANSFER_LIST);
     dw_gdma_ll_channel_set_src_handshake_interface(dma, DMA_CHANNEL, DW_GDMA_HANDSHAKE_HW);
     dw_gdma_ll_channel_set_dst_handshake_interface(dma, DMA_CHANNEL, DW_GDMA_HANDSHAKE_HW);
     dw_gdma_ll_channel_set_dst_handshake_periph(dma, DMA_CHANNEL, DW_GDMA_ROLE_PERIPH_DSI);
     dw_gdma_ll_channel_set_priority(dma, DMA_CHANNEL, 1);
     dw_gdma_ll_channel_set_src_outstanding_limit(dma, DMA_CHANNEL, 5);
     dw_gdma_ll_channel_set_dst_outstanding_limit(dma, DMA_CHANNEL, 2);
+    dw_gdma_ll_channel_set_link_list_master_port(dma, DMA_CHANNEL, DW_GDMA_LL_MASTER_PORT_MEMORY);
 
-    dw_gdma_ll_channel_set_src_addr(dma, DMA_CHANNEL, (uint32_t)(uintptr_t)framebuffer);
-    dw_gdma_ll_channel_set_dst_addr(dma, DMA_CHANNEL, MIPI_DSI_BRG_MEM_BASE);
-    dw_gdma_ll_channel_set_src_master_port(dma, DMA_CHANNEL, (intptr_t)framebuffer);
-    dw_gdma_ll_channel_set_dst_master_port(dma, DMA_CHANNEL, MIPI_DSI_BRG_MEM_BASE);
-    dw_gdma_ll_channel_set_src_burst_mode(dma, DMA_CHANNEL, DW_GDMA_BURST_MODE_INCREMENT);
-    dw_gdma_ll_channel_set_dst_burst_mode(dma, DMA_CHANNEL, DW_GDMA_BURST_MODE_FIXED);
-    dw_gdma_ll_channel_set_src_trans_width(dma, DMA_CHANNEL, DW_GDMA_TRANS_WIDTH_64);
-    dw_gdma_ll_channel_set_dst_trans_width(dma, DMA_CHANNEL, DW_GDMA_TRANS_WIDTH_64);
-    dw_gdma_ll_channel_set_src_burst_items(dma, DMA_CHANNEL, DW_GDMA_BURST_ITEMS_512);
-    dw_gdma_ll_channel_set_dst_burst_items(dma, DMA_CHANNEL, DW_GDMA_BURST_ITEMS_256);
-    dw_gdma_ll_channel_set_src_burst_len(dma, DMA_CHANNEL, 16);
-    dw_gdma_ll_channel_set_dst_burst_len(dma, DMA_CHANNEL, 16);
-    dw_gdma_ll_channel_set_trans_block_size(dma, DMA_CHANNEL, bytes / 8U);
-    dw_gdma_ll_channel_enable(dma, DMA_CHANNEL, true);
+    dw_gdma_link_list_item_t *item = s_dsi.descriptor;
+    dw_gdma_ll_lli_set_dst_addr(item, MIPI_DSI_BRG_MEM_BASE);
+    dw_gdma_ll_lli_set_src_master_port(item, (intptr_t)framebuffer);
+    dw_gdma_ll_lli_set_dst_master_port(item, MIPI_DSI_BRG_MEM_BASE);
+    dw_gdma_ll_lli_set_src_burst_mode(item, DW_GDMA_BURST_MODE_INCREMENT);
+    dw_gdma_ll_lli_set_dst_burst_mode(item, DW_GDMA_BURST_MODE_FIXED);
+    dw_gdma_ll_lli_set_src_trans_width(item, DW_GDMA_TRANS_WIDTH_64);
+    dw_gdma_ll_lli_set_dst_trans_width(item, DW_GDMA_TRANS_WIDTH_64);
+    dw_gdma_ll_lli_set_src_burst_items(item, DW_GDMA_BURST_ITEMS_512);
+    dw_gdma_ll_lli_set_dst_burst_items(item, DW_GDMA_BURST_ITEMS_256);
+    dw_gdma_ll_lli_set_src_burst_len(item, 16);
+    dw_gdma_ll_lli_set_dst_burst_len(item, 16);
+    dw_gdma_ll_lli_set_trans_block_size(item, bytes / 8U);
+    dw_gdma_ll_lli_set_link_list_master_port(item, DW_GDMA_LL_MASTER_PORT_MEMORY);
+
+    dw_gdma_ll_channel_enable_intr_generation(dma, DMA_CHANNEL, DW_GDMA_LL_CHANNEL_EVENT_DMA_TFR_DONE, true);
+    dw_gdma_ll_channel_enable_intr_propagation(dma, DMA_CHANNEL, DW_GDMA_LL_CHANNEL_EVENT_DMA_TFR_DONE, true);
+    s_dsi.next = (uint32_t)(uintptr_t)framebuffer;
+    dma_irq_enable(true);
+    return 0;
 }
 
 dmod_dmdsi_port_api_declaration(1.0, int, _start_video, ( const dmdsi_config_t *config, const void *framebuffer ))
@@ -453,14 +537,37 @@ dmod_dmdsi_port_api_declaration(1.0, int, _start_video, ( const dmdsi_config_t *
 
     mipi_dsi_host_ll_set_clock_lane_state(host, MIPI_DSI_LL_CLOCK_LANE_STATE_AUTO);
     if (framebuffer != NULL)
-        dma_start(framebuffer, (uint32_t)config->width * config->height * 2U);
+    {
+        int ret = dma_start(framebuffer, (uint32_t)config->width * config->height * 2U);
+        if (ret != 0)
+            return ret;
+    }
     mipi_dsi_host_ll_dpi_set_pattern_type(host, (mipi_dsi_pattern_type_t)config->pattern);
     mipi_dsi_host_ll_enable_video_mode(host, true);
     mipi_dsi_brg_ll_enable_dpi_output(bridge, config->pattern == dmdsi_pattern_none);
     mipi_dsi_brg_ll_update_dpi_config(bridge);
     bridge->int_clr.val = UINT32_MAX;
     s_dsi.video = true;
+    if (framebuffer != NULL)
+        dma_send_frame();
     return 0;
+}
+
+dmod_dmdsi_port_api_declaration(1.0, int, _set_framebuffer, ( const void *framebuffer ))
+{
+    if (!s_dsi.video || s_dsi.descriptor == NULL || framebuffer == NULL)
+        return -EINVAL;
+    s_dsi.next = (uint32_t)(uintptr_t)framebuffer;
+    uint32_t seen = s_dsi.started;
+    /* one frame started after the address was set is sent from it; the other buffer is free from then on */
+    for (uint32_t waited = 0; waited <= FRAME_TIMEOUT_MS; waited++)
+    {
+        if (s_dsi.started != seen)
+            return 0;
+        Dmod_ThreadSleep(1);
+    }
+    DMOD_LOG_ERROR("dmdsi: the DMA did not start a new frame\n");
+    return -ETIMEDOUT;
 }
 
 dmod_dmdsi_port_api_declaration(1.0, void, _set_pattern, ( dmdsi_pattern_t pattern ))
@@ -531,7 +638,15 @@ dmod_dmdsi_port_api_declaration(1.0, void, _stop, ( void ))
         mipi_dsi_host_ll_enable_video_mode(&MIPI_DSI_HOST, false);
         mipi_dsi_brg_ll_enable_dpi_output(&MIPI_DSI_BRIDGE, false);
         mipi_dsi_brg_ll_update_dpi_config(&MIPI_DSI_BRIDGE);
+        s_dsi.video = false;
+        dma_irq_enable(false);
         dw_gdma_ll_channel_enable(&DW_GDMA, DMA_CHANNEL, false);
+    }
+    if (s_dsi.descriptor_memory != NULL)
+    {
+        Dmod_Free(s_dsi.descriptor_memory);
+        s_dsi.descriptor_memory = NULL;
+        s_dsi.descriptor = NULL;
     }
     s_dsi.video = false;
     s_dsi.link = false;

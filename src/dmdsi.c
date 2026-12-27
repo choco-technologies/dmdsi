@@ -18,8 +18,10 @@ struct dmdrvi_context
 {
     uint32_t        magic;
     dmdsi_config_t  config;
-    void           *allocation;             /* of the frame buffer */
-    uint8_t        *framebuffer;
+    void           *allocation[2];          /* of the frame buffers */
+    uint8_t        *buffers[2];
+    uint8_t        *framebuffer;            /* the one that is drawn into (the other one is on the screen) */
+    unsigned        draw_index;
     size_t          framebuffer_size;
     bool            display_enabled;
     bool            backlight_on;
@@ -114,20 +116,34 @@ static int initialize_panel(dmini_context_t ini)
     return 0;
 }
 
-static int allocate_framebuffer(dmdrvi_context_t context)
+static int allocate_framebuffer(dmdrvi_context_t context, unsigned index)
 {
-    context->framebuffer_size = (size_t)context->config.width * context->config.height * 2U;
-    context->allocation = Dmod_MallocTagged(FRAMEBUFFER_HEAP, context->framebuffer_size + 2U * FRAMEBUFFER_ALIGNMENT);
-    if (context->allocation == NULL)
+    context->allocation[index] = Dmod_MallocTagged(FRAMEBUFFER_HEAP, context->framebuffer_size + 2U * FRAMEBUFFER_ALIGNMENT);
+    if (context->allocation[index] == NULL)
     {
-        DMOD_LOG_ERROR("dmdsi: no %u bytes in the heap \"%s\" for the frame buffer\n", (unsigned)context->framebuffer_size, FRAMEBUFFER_HEAP);
+        DMOD_LOG_ERROR("dmdsi: no %u bytes in the heap \"%s\" for a frame buffer\n", (unsigned)context->framebuffer_size, FRAMEBUFFER_HEAP);
         return -ENOMEM;
     }
-    uintptr_t address = ((uintptr_t)context->allocation + FRAMEBUFFER_ALIGNMENT - 1U) & ~(uintptr_t)(FRAMEBUFFER_ALIGNMENT - 1U);
-    context->framebuffer = (uint8_t *)address;
-    memset(context->framebuffer, 0, context->framebuffer_size);
-    dmdsi_port_sync(context->framebuffer, context->framebuffer_size);
+    uintptr_t address = ((uintptr_t)context->allocation[index] + FRAMEBUFFER_ALIGNMENT - 1U) & ~(uintptr_t)(FRAMEBUFFER_ALIGNMENT - 1U);
+    context->buffers[index] = (uint8_t *)address;
+    memset(context->buffers[index], 0, context->framebuffer_size);
+    dmdsi_port_sync(context->buffers[index], context->framebuffer_size);
     return 0;
+}
+
+/* One buffer on the screen, the other one to draw into */
+static int allocate_framebuffers(dmdrvi_context_t context)
+{
+    context->framebuffer_size = (size_t)context->config.width * context->config.height * 2U;
+    int ret = allocate_framebuffer(context, 0);
+    if (ret == 0)
+        ret = allocate_framebuffer(context, 1);
+    if (ret == 0)
+    {
+        context->draw_index = 1;
+        context->framebuffer = context->buffers[1];
+    }
+    return ret;
 }
 
 static int start_display(dmdrvi_context_t context, dmini_context_t ini)
@@ -136,9 +152,9 @@ static int start_display(dmdrvi_context_t context, dmini_context_t ini)
     if (ret == 0)
         ret = initialize_panel(ini);
     if (ret == 0 && context->config.pattern == dmdsi_pattern_none)
-        ret = allocate_framebuffer(context);
+        ret = allocate_framebuffers(context);
     if (ret == 0)
-        ret = dmdsi_port_start_video(&context->config, context->framebuffer);
+        ret = dmdsi_port_start_video(&context->config, context->buffers[0]);
     if (ret != 0)
     {
         dmdsi_port_stop();
@@ -152,8 +168,11 @@ static int start_display(dmdrvi_context_t context, dmini_context_t ini)
 
 static void release(dmdrvi_context_t context)
 {
-    if (context->allocation != NULL)
-        Dmod_Free(context->allocation);
+    for (unsigned i = 0; i < 2U; i++)
+    {
+        if (context->allocation[i] != NULL)
+            Dmod_Free(context->allocation[i]);
+    }
     context->magic = 0;
     Dmod_Free(context);
 }
@@ -239,23 +258,51 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmdsi, dmdrvi_ssize_t, _write, ( dmdrvi_con
     if (count == 0)
         return size == 0 ? 0 : -ENOSPC;
     memcpy(context->framebuffer + (size_t)offset, buffer, count);
-    dmdsi_port_sync(context->framebuffer + (size_t)offset, count);
     return (dmdrvi_ssize_t)count;
 }
 
-/* The lines of a rectangle that lie on the screen reach the memory */
-static void present(dmdrvi_context_t context, const dmdrvi_gfx_rect_t *rect)
+/* The drawn buffer goes on the screen and the other one, once the screen has left it, becomes the drawn one */
+static int swap_buffers(dmdrvi_context_t context)
 {
     if (context->framebuffer == NULL)
-        return;
-    uint32_t first = rect != NULL ? rect->y : 0U;
-    uint32_t lines = rect != NULL ? rect->height : context->config.height;
-    if (first >= context->config.height)
-        return;
-    if (lines > context->config.height - first)
-        lines = context->config.height - first;
+        return -ENOTSUP;
+    dmdsi_port_sync(context->framebuffer, context->framebuffer_size);
+    int ret = dmdsi_port_set_framebuffer(context->framebuffer);
+    if (ret == 0)
+    {
+        context->draw_index ^= 1U;
+        context->framebuffer = context->buffers[context->draw_index];
+    }
+    return ret;
+}
+
+/* The drawn area (NULL: everything) becomes visible: swap, then copy the area into the new drawn buffer so that it is as the
+ * screen is */
+static int present(dmdrvi_context_t context, const dmdrvi_gfx_rect_t *rect)
+{
+    if (context->framebuffer == NULL)
+        return 0;
+    uint32_t x = 0, y = 0, w = context->config.width, h = context->config.height;
+    if (rect != NULL)
+    {
+        if (rect->x >= context->config.width || rect->y >= context->config.height || rect->width == 0 || rect->height == 0)
+            return 0;
+        x = rect->x;
+        y = rect->y;
+        w = rect->width < context->config.width - x ? rect->width : context->config.width - x;
+        h = rect->height < context->config.height - y ? rect->height : context->config.height - y;
+    }
+
+    const uint8_t *drawn = context->framebuffer;
+    int ret = swap_buffers(context);
+    if (ret != 0)
+        return ret;
     size_t stride = (size_t)context->config.width * 2U;
-    dmdsi_port_sync(context->framebuffer + first * stride, lines * stride);
+    size_t offset = y * stride + x * 2U;
+    for (uint32_t line = 0; line < h; line++)
+        memcpy(context->framebuffer + offset + line * stride, drawn + offset + line * stride, (size_t)w * 2U);
+    dmdsi_port_sync(context->framebuffer + offset, (h - 1U) * stride + (size_t)w * 2U);
+    return 0;
 }
 
 static int fill_rect(dmdrvi_context_t context, const dmdrvi_gfx_fill_rect_t *rect)
@@ -275,8 +322,7 @@ static int fill_rect(dmdrvi_context_t context, const dmdrvi_gfx_fill_rect_t *rec
             to[column] = pixel;
     }
     dmdrvi_gfx_rect_t changed = { .x = rect->x, .y = rect->y, .width = (uint16_t)width, .height = (uint16_t)height };
-    present(context, &changed);
-    return 0;
+    return present(context, &changed);
 }
 
 static void get_info(dmdrvi_context_t context, dmdrvi_gfx_info_t *info)
@@ -288,19 +334,17 @@ static void get_info(dmdrvi_context_t context, dmdrvi_gfx_info_t *info)
     info->bytes_per_pixel = 2;
     info->stride = (uint32_t)context->config.width * 2U;
     info->framebuffer_size = info->stride * context->config.height;
-    info->buffer_count = 1;
+    info->buffer_count = 2;
 }
 
 static int ioctl_control(dmdrvi_context_t context, int command, void *arg)
 {
     switch (command)
     {
-        case DMDRVI_IOCTL_GFX_SWAP_BUFFERS:         /* one buffer: what was drawn reaches the memory */
-            present(context, NULL);
-            return 0;
+        case DMDRVI_IOCTL_GFX_SWAP_BUFFERS:
+            return swap_buffers(context);
         case DMDRVI_IOCTL_GFX_PRESENT:
-            present(context, (const dmdrvi_gfx_rect_t *)arg);
-            return 0;
+            return present(context, (const dmdrvi_gfx_rect_t *)arg);
         case DMDRVI_IOCTL_GFX_WAIT_VSYNC:
             return dmdsi_port_wait_frame(arg != NULL ? *(const uint32_t *)arg : VSYNC_TIMEOUT_MS);
         case DMDRVI_IOCTL_GFX_FILL_RECT:
@@ -354,8 +398,7 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmdsi, int, _flush, ( dmdrvi_context_t cont
 {
     if (!is_valid(context))
         return -EINVAL;
-    present(context, NULL);
-    return 0;
+    return present(context, NULL);
 }
 
 dmod_dmdrvi_dif_api_declaration(2.0, dmdsi, int, _stat, ( dmdrvi_context_t context, const char* path, dmdrvi_stat_t* stat ))
