@@ -14,6 +14,9 @@ dmd=./${module}.dmd => ${destination}/${module}.dmd [origin=${dmf_dir}/${module}
 # Version information
 version=./${module}_version.txt => ${destination}/${module}_version.txt [origin=${dmf_dir}/${module}_version.txt]
 
+# === Configuration ===
+configs=./configs => ${destination}/${module}/configs [origin=${repo_dir}/configs]
+
 # === Documentation ===
 # Module documentation in markdown format for dmf-man tool
 docs=./docs => ${destination}/${module}/docs [origin=${repo_dir}/docs]

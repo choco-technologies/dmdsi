@@ -9,6 +9,10 @@ dmdsi DMOD library module.
 
 Driver of the MIPI DSI host (video and command mode), with the chip-specific part in dmdsi_port. First target: ESP32-P4.
 
+The driver registers `/dev/dmdsi0` with the graphics ioctls of `dmdrvi_ioctl.h` (one frame buffer, in the heap "psram"). The keys of
+its `.ini` section are listed in `include/dmdsi.h`; `configs/board/esp32p4-lcd8.ini` is the 8" 800x1280 panel of the Waveshare
+ESP32-P4-WIFI6-Touch-LCD-8. It needs the PSRAM (dmqspi, dmpsram) started before it.
+
 ## Building
 
 ### Using CMake
