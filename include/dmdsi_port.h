@@ -18,6 +18,9 @@ dmod_dmdsi_port_api(1.0, int, _dcs_read, ( uint8_t command, uint8_t *data, size_
 /** The video: the frame buffer (RGB565, in the external RAM) is sent over and over by the DMA; NULL with a pattern */
 dmod_dmdsi_port_api(1.0, int, _start_video, ( const dmdsi_config_t *config, const void *framebuffer ));
 
+/** The DMA sends `framebuffer` from the next frame on; returns when it does, so the other buffer may be drawn into */
+dmod_dmdsi_port_api(1.0, int, _set_framebuffer, ( const void *framebuffer ));
+
 dmod_dmdsi_port_api(1.0, void, _set_pattern, ( dmdsi_pattern_t pattern ));
 
 /** What the CPU wrote into the frame buffer reaches the memory that the DMA reads */
