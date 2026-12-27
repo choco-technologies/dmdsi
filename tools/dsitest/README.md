@@ -1,0 +1,5 @@
+# dsitest
+
+`dsitest [seconds]` (600 by default): draws a grid with a white frame on `/dev/dmdsi0` and moves a square over it while it copies
+memory and loads and unloads a module. Every 10 s it prints how many of its polls found an underrun of the DSI bridge. Watch the
+picture: it must stay still.
