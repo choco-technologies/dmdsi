@@ -39,6 +39,51 @@ static void draw_background(void *fp, const dmdrvi_gfx_info_t *info)
     fill(fp, info->width - 6U, 0, 6, info->height, 0xFFFFFFFF);
 }
 
+#define TOUCH_DEVICE        "/dev/dmgt9110"
+#define DOT                 24U
+
+/* A dot under every finger: where the touch panel says it is must be where the finger is */
+static int touch(void *fp, const dmdrvi_gfx_info_t *info, uint32_t seconds)
+{
+    void *panel = Dmod_FileOpen(TOUCH_DEVICE, "r");
+    if (panel == NULL)
+    {
+        Dmod_Printf("dsitest: cannot open " TOUCH_DEVICE "\n");
+        return -1;
+    }
+    static const uint32_t colors[DMDRVI_INPUT_MAX_CONTACTS > 5 ? DMDRVI_INPUT_MAX_CONTACTS : 5] =
+        { 0xFFFF0000, 0xFF00FF00, 0xFF00A0FF, 0xFFFFFF00, 0xFFFF00FF };
+    uint32_t start = dmosi_get_tick_count();
+    uint32_t touching = 0;
+    Dmod_Printf("dsitest: touch the screen for %u s\n", (unsigned)seconds);
+    while (dmosi_get_tick_count() - start < seconds * 1000U)
+    {
+        dmdrvi_input_state_t state;
+        memset(&state, 0, sizeof(state));
+        if (Dmod_Ioctl(panel, DMDRVI_IOCTL_INPUT_GET_STATE, &state) != 0)
+        {
+            Dmod_Printf("dsitest: the touch panel does not answer\n");
+            break;
+        }
+        for (uint32_t i = 0; i < state.contact_count && i < 5U; i++)
+        {
+            uint32_t x = state.contacts[i].x, y = state.contacts[i].y;
+            if (x < info->width && y < info->height)
+                fill(fp, x > DOT / 2U ? x - DOT / 2U : 0U, y > DOT / 2U ? y - DOT / 2U : 0U, DOT, DOT, colors[i]);
+        }
+        if (state.contact_count != touching)
+        {
+            touching = state.contact_count;
+            if (touching != 0U)
+                Dmod_Printf("dsitest: %u finger(s), the first at %u,%u\n", (unsigned)touching, (unsigned)state.contacts[0].x,
+                            (unsigned)state.contacts[0].y);
+        }
+        dmosi_thread_sleep(10);
+    }
+    Dmod_FileClose(panel);
+    return 0;
+}
+
 static void run(void *fp, const dmdrvi_gfx_info_t *info, uint8_t *from, uint8_t *to, uint32_t seconds)
 {
     uint32_t start = dmosi_get_tick_count();
@@ -81,7 +126,9 @@ static void run(void *fp, const dmdrvi_gfx_info_t *info, uint8_t *from, uint8_t 
 
 int main(int argc, char *argv[])
 {
-    uint32_t seconds = argc > 1 ? parse_seconds(argv[1]) : 600U;
+    bool touching = argc > 1 && strcmp(argv[1], "touch") == 0;
+    int number = touching ? 2 : 1;
+    uint32_t seconds = argc > number ? parse_seconds(argv[number]) : 600U;
     void *fp = Dmod_FileOpen(DEVICE, "r+");
     if (fp == NULL)
     {
@@ -89,6 +136,17 @@ int main(int argc, char *argv[])
         return -1;
     }
     dmdrvi_gfx_info_t info = { 0 };
+    if (touching)
+    {
+        int result = -1;
+        if (Dmod_Ioctl(fp, DMDRVI_IOCTL_GFX_GET_INFO, &info) == 0)
+        {
+            draw_background(fp, &info);
+            result = touch(fp, &info, seconds);
+        }
+        Dmod_FileClose(fp);
+        return result;
+    }
     uint8_t *from = Dmod_Malloc(COPY_BYTES);
     uint8_t *to = Dmod_Malloc(COPY_BYTES);
     int ret = -1;
